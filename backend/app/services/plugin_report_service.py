@@ -407,6 +407,14 @@ async def run_report(
 #: Most transactions handed to a code report in one run.
 MAX_INPUT_TRANSACTIONS = 20_000
 
+ASSET_INPUT_FIELDS = {
+    "id", "name", "type", "ticker", "isin", "currency", "units", "average_price",
+    "current_value", "current_value_primary", "source", "group_id",
+}
+ASSET_TRANSACTION_INPUT_FIELDS = {
+    "id", "asset_id", "date", "kind", "quantity", "price", "fee", "old_units", "new_units", "source",
+}
+
 
 class CodeReportUnavailable(Exception):
     """Plugins with code can't run here (no runner), or the runner can't be reached."""
@@ -588,6 +596,67 @@ async def _categories_input(session: AsyncSession, workspace_id: uuid.UUID) -> l
     ]
 
 
+async def _assets_input(
+    session: AsyncSession, workspace_id: uuid.UUID, currency: str
+) -> list[dict[str, Any]]:
+    """Current holdings only. Read the latest reported amount without loading the ledger."""
+    from app.models.asset import Asset
+    from app.models.asset_group import AssetGroup
+    from app.models.asset_value import AssetValue, reported_values
+    from app.services.asset_service import asset_snapshot, held_on
+
+    today = app_today()
+    latest_id = (
+        select(AssetValue.id)
+        .correlate(Asset)
+        .where(
+            AssetValue.workspace_id == workspace_id,
+            AssetValue.asset_id == Asset.id,
+            AssetValue.date <= today,
+            reported_values(),
+        )
+        .order_by(AssetValue.date.desc(), AssetValue.id.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    rows = await session.execute(
+        select(Asset, AssetGroup.name, AssetValue)
+        .outerjoin(AssetValue, AssetValue.id == latest_id)
+        .outerjoin(AssetGroup, (AssetGroup.id == Asset.group_id) & (AssetGroup.workspace_id == workspace_id))
+        .where(Asset.workspace_id == workspace_id, Asset.is_archived.is_(False), held_on(today))
+        .order_by(Asset.position, Asset.name, Asset.id)
+    )
+    rates: dict[str, Decimal | None] = {}
+    holdings = []
+    for asset, group_name, latest in rows:
+        snapshot = await asset_snapshot(session, asset, latest, currency, rates)
+        row = snapshot.model_dump(mode="json", include=ASSET_INPUT_FIELDS)
+        row["group_name"] = group_name
+        holdings.append(row)
+    return holdings
+
+
+async def _asset_transactions_input(session: AsyncSession, workspace_id: uuid.UUID) -> list[dict[str, Any]]:
+    """All retained trades, including closed holdings, in ledger replay order."""
+    from app.models.asset import Asset
+    from app.models.asset_transaction import AssetTransaction as Trade
+    from app.schemas.asset import AssetTransactionRead
+
+    rows = await session.execute(
+        select(Trade, Asset.ticker, Asset.isin, Asset.currency)
+        .join(Asset, Asset.id == Trade.asset_id)
+        .where(Trade.workspace_id == workspace_id, Asset.workspace_id == workspace_id)
+        .order_by(Trade.date, case((Trade.kind == "split", 0), else_=1), Trade.created_at, Trade.id)
+    )
+    transactions = []
+    for tx, ticker, isin, currency in rows:
+        transaction = AssetTransactionRead.model_validate(tx)
+        row = transaction.model_dump(mode="json", include=ASSET_TRANSACTION_INPUT_FIELDS)
+        row.update(ticker=ticker, isin=isin, currency=currency)
+        transactions.append(row)
+    return transactions
+
+
 async def _goals_input(
     session: AsyncSession, workspace_id: uuid.UUID, user_id: uuid.UUID
 ) -> list[dict[str, Any]]:
@@ -667,6 +736,10 @@ async def run_code_report(
         data["accounts"] = await _accounts_input(session, workspace_id, account_ids)
     if "categories" in report.inputs:
         data["categories"] = await _categories_input(session, workspace_id)
+    if "assets" in report.inputs:
+        data["assets"] = await _assets_input(session, workspace_id, currency)
+    if "asset_transactions" in report.inputs:
+        data["asset_transactions"] = await _asset_transactions_input(session, workspace_id)
     if "goals" in report.inputs:
         data["goals"] = await _goals_input(session, workspace_id, user_id)
     params = {

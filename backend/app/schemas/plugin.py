@@ -4,6 +4,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.plugins.manifest import ReportInput
+
 
 class PluginFieldRead(BaseModel):
     key: str
@@ -64,7 +66,7 @@ class PluginReportDefinitionRead(BaseModel):
     name: dict[str, str]
     description: dict[str, str] | None = None
     code: bool = False
-    inputs: list[Literal["transactions", "accounts", "categories", "goals"]] = []
+    inputs: list[ReportInput] = []
     measure: Literal["expenses", "income", "net"]
     group_by: Literal["category", "category_group", "payee", "account", "month"] | None = None
     chart: Literal["bar", "line", "area", "pie", "table"]

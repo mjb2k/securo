@@ -1083,6 +1083,19 @@ async def _fill_sale_results(
                 )
 
 
+async def asset_snapshot(
+    session: AsyncSession,
+    asset: Asset,
+    latest: Optional[AssetValue],
+    primary_currency: str,
+    rates: dict[str, Optional[Decimal]],
+) -> AssetRead:
+    """Value a preloaded holding in the viewer's currency without loading history counts."""
+    snapshot = _asset_to_read(asset, latest, value_count=0)
+    await stamp_primary_values(session, snapshot, primary_currency, rates)
+    return snapshot
+
+
 async def stamp_primary_values(
     session: AsyncSession,
     asset: AssetRead,
